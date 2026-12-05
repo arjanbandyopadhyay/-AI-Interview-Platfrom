@@ -5,10 +5,9 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { ServerUrl } from '../App';
 import { BsArrowRight } from 'react-icons/bs';
+import { splitIntoChunks, fetchSpeech, playUrl, stopSpeech } from '../utils/ttsPlayer';
 
 /* ---------- Small animated pieces ---------- */
-
-// Little equalizer bars (like the speaking indicator in a video-call UI)
 function AudioBars({ active }) {
   return (
     <div className="flex items-center gap-[3px] h-4">
@@ -37,7 +36,6 @@ function BotAvatar({ state }) {
 
   return (
     <div className="relative flex items-center justify-center w-44 h-44 sm:w-52 sm:h-52">
-      {/* Speaking: expanding pulse rings */}
       {speaking &&
         [0, 1, 2].map((i) => (
           <motion.span
@@ -49,7 +47,6 @@ function BotAvatar({ state }) {
           />
         ))}
 
-      {/* Listening: gentle breathing ring */}
       {listening && (
         <motion.span
           className="absolute w-36 h-36 sm:w-40 sm:h-40 rounded-full border-2 border-teal-300"
@@ -58,7 +55,6 @@ function BotAvatar({ state }) {
         />
       )}
 
-      {/* Soft glow behind the bot */}
       <motion.span
         className="absolute w-32 h-32 sm:w-36 sm:h-36 rounded-full bg-emerald-300 blur-2xl"
         animate={{ opacity: speaking ? [0.35, 0.65, 0.35] : 0.2 }}
@@ -82,7 +78,6 @@ function BotAvatar({ state }) {
       >
         <FaRobot className="text-white" size={56} />
 
-        {/* Speaking indicator badge */}
         <span className="absolute -top-1 -right-1 w-10 h-10 rounded-full bg-teal-700 border-2 border-white shadow-md flex items-center justify-center">
           <AudioBars active={speaking} />
         </span>
@@ -91,7 +86,7 @@ function BotAvatar({ state }) {
   );
 }
 
-/* ---------- Voice picking ---------- */
+/* ---------- Browser voice (fallback) ---------- */
 
 // Prefer natural / neural / network voices over the default robotic ones
 const pickBestVoice = (voices) => {
@@ -101,13 +96,13 @@ const pickBestVoice = (voices) => {
   const score = (v) => {
     const n = v.name.toLowerCase();
     let s = 0;
-    if (/natural|neural|online/.test(n)) s += 100;          // Edge / Windows neural voices
-    if (/google/.test(n)) s += 60;                          // Chrome / Android Google voices
-    if (/premium|enhanced/.test(n)) s += 50;                // iOS / macOS enhanced voices
+    if (/natural|neural|online/.test(n)) s += 100;
+    if (/google/.test(n)) s += 60;
+    if (/premium|enhanced/.test(n)) s += 50;
     if (/aria|jenny|neerja|prabhat|samantha|serena|daniel|karen|moira|ava/.test(n)) s += 20;
     if (v.lang === "en-IN") s += 15;
     else if (v.lang === "en-US" || v.lang === "en-GB") s += 5;
-    if (v.localService === false) s += 10;                  // network voices usually sound better
+    if (v.localService === false) s += 10;
     return s;
   };
 
@@ -135,8 +130,9 @@ function Step2Interview({ interviewData, onFinish }) {
   const wantMicRef = useRef(false);
   const aiSpeakingRef = useRef(false);
   const restartTimerRef = useRef(null);
-  const voiceRef = useRef(null);      // chosen voice lives in a ref so late voice loading can't restart the intro
+  const voiceRef = useRef(null);      // browser fallback voice (kept in a ref so late loading can't restart the intro)
   const speakIdRef = useRef(0);       // identifies the latest speakText call
+  const cloudOkRef = useRef(true);    // turns false for the session if the cloud voice fails
 
   const currentQuestion = questions[currentIndex];
   const isLastQuestion = currentIndex + 1 >= questions.length;
@@ -145,7 +141,7 @@ function Step2Interview({ interviewData, onFinish }) {
     isMicOnRef.current = isMicOn;
   }, [isMicOn]);
 
-  // ---------- Voices ----------
+  // ---------- Browser voices (used only as a fallback) ----------
   useEffect(() => {
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices();
@@ -157,7 +153,11 @@ function Step2Interview({ interviewData, onFinish }) {
     loadVoices();
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
+    // Don't block the interview forever if the browser reports no voices at all
+    const readyTimer = setTimeout(() => setVoiceReady(true), 1500);
+
     return () => {
+      clearTimeout(readyTimer);
       window.speechSynthesis.onvoiceschanged = null;
     };
   }, []);
@@ -180,7 +180,6 @@ function Step2Interview({ interviewData, onFinish }) {
   };
 
   const toggleMic = () => {
-    // Mic is "on" but the browser stopped it: one tap resumes it
     if (isMicOn && !isListening && !aiSpeakingRef.current) {
       startMic();
       return;
@@ -194,18 +193,53 @@ function Step2Interview({ interviewData, onFinish }) {
   };
 
   // ---------- Text to speech ----------
-  // Speaks sentence by sentence: more natural pacing, and avoids Chrome cutting off long text
-  const speakText = (text, { restartMic = true } = {}) => {
-    return new Promise((resolve) => {
+  // Speaks one chunk with the browser voice (fallback path)
+  const speakWithBrowser = (text, onStart) =>
+    new Promise((resolve) => {
+      const voice = voiceRef.current;
+      if (!window.speechSynthesis || !voice) {
+        resolve();
+        return;
+      }
+      const u = new SpeechSynthesisUtterance(text);
+      u.voice = voice;
+      u.lang = voice.lang;
+      u.rate = 0.98;
+      u.pitch = 1;
+      u.volume = 1;
+      u.onstart = () => onStart?.();
+      u.onend = () => resolve();
+      u.onerror = () => resolve();
+      window.speechSynthesis.speak(u);
+    });
+
+  // Cloud voice first (Google Cloud TTS via our server), browser voice if it fails.
+  // Audio for all chunks is requested up front, so chunk 2 is usually ready when chunk 1 ends.
+  const speakText = (text, { restartMic = true } = {}) =>
+    new Promise((resolve) => {
       const myId = ++speakIdRef.current;
       let finished = false;
-      let safetyTimer = null;
       let started = false;
+      let safetyTimer = null;
+
+      const chunks = splitIntoChunks(text);
+
+      const prefetched = chunks.map((c) =>
+        cloudOkRef.current
+          ? fetchSpeech(c).catch(() => {
+              cloudOkRef.current = false; // stop trying cloud for the rest of this session
+              return null;
+            })
+          : Promise.resolve(null)
+      );
 
       const finish = () => {
         if (finished) return;
         finished = true;
         clearTimeout(safetyTimer);
+
+        // free any audio that was fetched but never played
+        prefetched.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u)).catch(() => {}));
 
         // A newer speakText call took over: don't touch shared state
         if (myId !== speakIdRef.current) {
@@ -222,55 +256,68 @@ function Step2Interview({ interviewData, onFinish }) {
         resolve();
       };
 
-      const voice = voiceRef.current;
-      if (!window.speechSynthesis || !voice) {
-        finish();
-        return;
-      }
-      window.speechSynthesis.cancel();
+      // Stop whatever is currently playing (cloud audio or browser voice)
+      stopSpeech();
+      window.speechSynthesis?.cancel();
 
-      const sentences = (text.match(/[^.!?]+[.!?]*/g) || [text])
-        .map((s) => s.trim())
-        .filter(Boolean);
+      const markStarted = () => {
+        if (started) return;
+        started = true;
+        aiSpeakingRef.current = true;
+        setIsAIPlaying(true);
+        stopMic();
+      };
 
-      const estimatedMs = Math.max(4000, text.length * 95 + sentences.length * 400) + 2000;
+      const estimatedMs = text.length * 110 + chunks.length * 2000 + 8000;
       safetyTimer = setTimeout(() => {
-        window.speechSynthesis.cancel();
+        stopSpeech();
+        window.speechSynthesis?.cancel();
         finish();
       }, estimatedMs);
 
       let index = 0;
-      const speakNext = () => {
-        if (finished || myId !== speakIdRef.current) return;
-        if (index >= sentences.length) {
-          setTimeout(finish, 250);
+      const speakNext = async () => {
+        if (finished || myId !== speakIdRef.current) {
+          finish();
+          return;
+        }
+        if (index >= chunks.length) {
+          setTimeout(finish, 200);
           return;
         }
 
-        const utterance = new SpeechSynthesisUtterance(sentences[index++]);
-        utterance.voice = voice;
-        utterance.lang = voice.lang;
-        utterance.rate = 0.98;
-        utterance.pitch = 1;
-        utterance.volume = 1;
+        const i = index++;
+        const url = await prefetched[i];
 
-        utterance.onstart = () => {
-          if (started) return;
-          started = true;
-          aiSpeakingRef.current = true;
-          setIsAIPlaying(true);
-          stopMic();
-        };
-        utterance.onend = () => setTimeout(speakNext, 180); // short, natural pause between sentences
-        utterance.onerror = () => finish();
+        if (finished || myId !== speakIdRef.current) {
+          if (url) URL.revokeObjectURL(url);
+          finish();
+          return;
+        }
 
-        window.speechSynthesis.speak(utterance);
+        try {
+          if (!url) throw new Error("no cloud audio");
+          await playUrl(url, markStarted);
+        } catch {
+          if (finished || myId !== speakIdRef.current) {
+            finish();
+            return;
+          }
+          await speakWithBrowser(chunks[i], markStarted);
+        } finally {
+          if (url) URL.revokeObjectURL(url);
+        }
+
+        if (finished || myId !== speakIdRef.current) {
+          finish();
+          return;
+        }
+        setTimeout(speakNext, 120); // short natural pause between chunks
       };
 
       setSubtitle(text);
       speakNext();
     });
-  };
 
   // ---------- Intro + question narration ----------
   useEffect(() => {
@@ -296,7 +343,6 @@ function Step2Interview({ interviewData, onFinish }) {
     };
 
     runIntro();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voiceReady, isIntroPhase, currentIndex]);
 
   // Reset the clock whenever a new question appears (it starts after narration)
@@ -304,7 +350,7 @@ function Step2Interview({ interviewData, onFinish }) {
     if (isIntroPhase || !currentQuestion) return;
     setTimeLeft(currentQuestion.timeLimit || 60);
     setTimerRunning(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    
   }, [isIntroPhase, currentIndex]);
 
   // Countdown
@@ -322,7 +368,6 @@ function Step2Interview({ interviewData, onFinish }) {
     }, 1000);
 
     return () => clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isIntroPhase, currentIndex, timerRunning, feedback]);
 
   // ---------- Speech recognition (with auto-restart for mobile) ----------
@@ -423,6 +468,7 @@ function Step2Interview({ interviewData, onFinish }) {
 
   const finishInterview = async () => {
     stopMic();
+    stopSpeech();
     setIsMicOn(false);
     setIsFinishing(true);
     try {
@@ -447,7 +493,7 @@ function Step2Interview({ interviewData, onFinish }) {
     if (timeLeft === 0 && !isSubmitting && !feedback) {
       submitAnswer();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    
   }, [timeLeft]);
 
   // Cleanup on unmount
@@ -455,6 +501,8 @@ function Step2Interview({ interviewData, onFinish }) {
     return () => {
       wantMicRef.current = false;
       clearTimeout(restartTimerRef.current);
+      speakIdRef.current += 1; // invalidate any running speakText call
+      stopSpeech();
       window.speechSynthesis.cancel();
     };
   }, []);
