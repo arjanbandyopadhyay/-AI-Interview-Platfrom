@@ -1,12 +1,118 @@
-import maleVedio from '../assets/male-ai.mp4';
-import femaleVedio from '../assets/female-ai.mp4';
 import Timer from './Timer';
 import { motion } from "motion/react";
-import { FaMicrophone, FaMicrophoneSlash } from 'react-icons/fa';
+import { FaMicrophone, FaMicrophoneSlash, FaRobot } from 'react-icons/fa';
 import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { ServerUrl } from '../App';
 import { BsArrowRight } from 'react-icons/bs';
+
+/* ---------- Small animated pieces ---------- */
+
+// Little equalizer bars (like the speaking indicator in a video-call UI)
+function AudioBars({ active }) {
+  return (
+    <div className="flex items-center gap-[3px] h-4">
+      {[0, 1, 2, 3].map((i) => (
+        <motion.span
+          key={i}
+          className="w-[3px] h-full rounded-full bg-white"
+          style={{ originY: 0.5 }}
+          animate={active ? { scaleY: [0.3, 1, 0.5, 0.9, 0.3] } : { scaleY: 0.3 }}
+          transition={
+            active
+              ? { duration: 0.9, repeat: Infinity, delay: i * 0.12, ease: "easeInOut" }
+              : { duration: 0.2 }
+          }
+        />
+      ))}
+    </div>
+  );
+}
+
+// Bot icon with pulse rings while speaking, soft ring while listening
+function BotAvatar({ state }) {
+  const speaking = state === "speaking";
+  const listening = state === "listening";
+  const thinking = state === "thinking";
+
+  return (
+    <div className="relative flex items-center justify-center w-44 h-44 sm:w-52 sm:h-52">
+      {/* Speaking: expanding pulse rings */}
+      {speaking &&
+        [0, 1, 2].map((i) => (
+          <motion.span
+            key={i}
+            className="absolute w-32 h-32 sm:w-36 sm:h-36 rounded-full border-2 border-emerald-400"
+            initial={{ scale: 1, opacity: 0.6 }}
+            animate={{ scale: 1.7, opacity: 0 }}
+            transition={{ duration: 2, repeat: Infinity, delay: i * 0.6, ease: "easeOut" }}
+          />
+        ))}
+
+      {/* Listening: gentle breathing ring */}
+      {listening && (
+        <motion.span
+          className="absolute w-36 h-36 sm:w-40 sm:h-40 rounded-full border-2 border-teal-300"
+          animate={{ scale: [1, 1.08, 1], opacity: [0.9, 0.4, 0.9] }}
+          transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}
+        />
+      )}
+
+      {/* Soft glow behind the bot */}
+      <motion.span
+        className="absolute w-32 h-32 sm:w-36 sm:h-36 rounded-full bg-emerald-300 blur-2xl"
+        animate={{ opacity: speaking ? [0.35, 0.65, 0.35] : 0.2 }}
+        transition={{ duration: 1.2, repeat: speaking ? Infinity : 0, ease: "easeInOut" }}
+      />
+
+      <motion.div
+        className="relative z-10 w-32 h-32 sm:w-36 sm:h-36 rounded-full bg-gradient-to-br from-emerald-500 to-teal-500 shadow-xl flex items-center justify-center"
+        animate={
+          speaking
+            ? { scale: [1, 1.05, 1] }
+            : thinking
+              ? { rotate: [0, 4, -4, 0] }
+              : { y: [0, -4, 0] }
+        }
+        transition={{
+          duration: speaking ? 0.9 : thinking ? 1.2 : 2.6,
+          repeat: Infinity,
+          ease: "easeInOut",
+        }}
+      >
+        <FaRobot className="text-white" size={56} />
+
+        {/* Speaking indicator badge */}
+        <span className="absolute -top-1 -right-1 w-10 h-10 rounded-full bg-teal-700 border-2 border-white shadow-md flex items-center justify-center">
+          <AudioBars active={speaking} />
+        </span>
+      </motion.div>
+    </div>
+  );
+}
+
+/* ---------- Voice picking ---------- */
+
+// Prefer natural / neural / network voices over the default robotic ones
+const pickBestVoice = (voices) => {
+  const english = voices.filter((v) => v.lang?.toLowerCase().startsWith("en"));
+  const pool = english.length ? english : voices;
+
+  const score = (v) => {
+    const n = v.name.toLowerCase();
+    let s = 0;
+    if (/natural|neural|online/.test(n)) s += 100;          // Edge / Windows neural voices
+    if (/google/.test(n)) s += 60;                          // Chrome / Android Google voices
+    if (/premium|enhanced/.test(n)) s += 50;                // iOS / macOS enhanced voices
+    if (/aria|jenny|neerja|prabhat|samantha|serena|daniel|karen|moira|ava/.test(n)) s += 20;
+    if (v.lang === "en-IN") s += 15;
+    else if (v.lang === "en-US" || v.lang === "en-GB") s += 5;
+    if (v.localService === false) s += 10;                  // network voices usually sound better
+    return s;
+  };
+
+  return [...pool].sort((a, b) => score(b) - score(a))[0];
+};
 
 function Step2Interview({ interviewData, onFinish }) {
   const { interviewId, questions, userName } = interviewData;
@@ -18,20 +124,20 @@ function Step2Interview({ interviewData, onFinish }) {
   const [answer, setAnswer] = useState("");
   const [feedback, setFeedback] = useState("");
   const [timeLeft, setTimeLeft] = useState(questions[0]?.timeLimit || 60);
-  const [selectedVoice, setSelectedVoice] = useState(null);
+  const [voiceReady, setVoiceReady] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isFinishing, setIsFinishing] = useState(false);
-  const [voiceGender, setVoiceGender] = useState("female");
   const [subtitle, setSubtitle] = useState("");
 
-  // --- new: mic / timer state ---
-  const [isListening, setIsListening] = useState(false);   // is the browser recognizer actually running?
-  const [timerRunning, setTimerRunning] = useState(false); // countdown starts after the question is spoken
-  const wantMicRef = useRef(false);        // should the mic be running right now?
-  const aiSpeakingRef = useRef(false);     // is the AI speaking right now? (ref avoids stale state)
+  // mic / timer state
+  const [isListening, setIsListening] = useState(false);
+  const [timerRunning, setTimerRunning] = useState(false);
+  const wantMicRef = useRef(false);
+  const aiSpeakingRef = useRef(false);
   const restartTimerRef = useRef(null);
+  const voiceRef = useRef(null);      // chosen voice lives in a ref so late voice loading can't restart the intro
+  const speakIdRef = useRef(0);       // identifies the latest speakText call
 
-  const vedioRef = useRef(null);
   const currentQuestion = questions[currentIndex];
   const isLastQuestion = currentIndex + 1 >= questions.length;
   const isMicOnRef = useRef(isMicOn);
@@ -44,36 +150,8 @@ function Step2Interview({ interviewData, onFinish }) {
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices();
       if (!voices.length) return;
-
-      const femaleVoice = voices.find(v =>
-        v.name.toLowerCase().includes("zira") ||
-        v.name.toLowerCase().includes("samantha") ||
-        v.name.toLowerCase().includes("female")
-      );
-
-      if (femaleVoice) {
-        setSelectedVoice(femaleVoice);
-        setVoiceGender("female");
-        return;
-      }
-
-      const maleVoice = voices.find(v =>
-        v.name.toLowerCase().includes("david") ||
-        v.name.toLowerCase().includes("mark") ||
-        v.name.toLowerCase().includes("male")
-      );
-
-      if (maleVoice) {
-        setSelectedVoice(maleVoice);
-        setVoiceGender("male");
-        return;
-      }
-
-      // FIX: `fallback` was never defined (crashed on many Android devices)
-      const fallback = voices.find(v => v.lang?.toLowerCase().startsWith("en")) || voices[0];
-      const looksMale = /\b(male|man|guy)\b/i.test(fallback.name);
-      setSelectedVoice(fallback);
-      setVoiceGender(looksMale ? "male" : "female");
+      voiceRef.current = pickBestVoice(voices);
+      setVoiceReady(true);
     };
 
     loadVoices();
@@ -84,14 +162,12 @@ function Step2Interview({ interviewData, onFinish }) {
     };
   }, []);
 
-  const vedioSource = voiceGender === "male" ? maleVedio : femaleVedio;
-
   // ---------- Mic controls ----------
   const startMic = () => {
     wantMicRef.current = true;
-    if (aiSpeakingRef.current) return; // will be started when the AI finishes speaking
+    if (aiSpeakingRef.current) return; // starts again when the AI finishes speaking
     try {
-      recognitionRef.current?.start(); // throws if already running; that's fine
+      recognitionRef.current?.start();
     } catch {}
   };
 
@@ -118,20 +194,25 @@ function Step2Interview({ interviewData, onFinish }) {
   };
 
   // ---------- Text to speech ----------
+  // Speaks sentence by sentence: more natural pacing, and avoids Chrome cutting off long text
   const speakText = (text, { restartMic = true } = {}) => {
     return new Promise((resolve) => {
-      // FIX: declared before `finish` so it can never be used before initialization
+      const myId = ++speakIdRef.current;
       let finished = false;
       let safetyTimer = null;
+      let started = false;
 
       const finish = () => {
         if (finished) return;
         finished = true;
         clearTimeout(safetyTimer);
-        if (vedioRef.current) {
-          vedioRef.current.pause();
-          vedioRef.current.currentTime = 0;
+
+        // A newer speakText call took over: don't touch shared state
+        if (myId !== speakIdRef.current) {
+          resolve();
+          return;
         }
+
         aiSpeakingRef.current = false;
         setIsAIPlaying(false);
         if (restartMic && isMicOnRef.current) {
@@ -141,40 +222,59 @@ function Step2Interview({ interviewData, onFinish }) {
         resolve();
       };
 
-      if (!window.speechSynthesis || !selectedVoice) {
+      const voice = voiceRef.current;
+      if (!window.speechSynthesis || !voice) {
         finish();
         return;
       }
       window.speechSynthesis.cancel();
 
-      const humanText = text.replace(/,/g, ", ...").replace(/\./g, ". ...");
-      const utterance = new SpeechSynthesisUtterance(humanText);
-      utterance.voice = selectedVoice;
-      utterance.rate = 0.92;
-      utterance.pitch = 1.05;
-      utterance.volume = 1.05;
+      const sentences = (text.match(/[^.!?]+[.!?]*/g) || [text])
+        .map((s) => s.trim())
+        .filter(Boolean);
 
-      const estimatedMs = Math.max(4000, humanText.length * 90);
-      safetyTimer = setTimeout(finish, estimatedMs);
+      const estimatedMs = Math.max(4000, text.length * 95 + sentences.length * 400) + 2000;
+      safetyTimer = setTimeout(() => {
+        window.speechSynthesis.cancel();
+        finish();
+      }, estimatedMs);
 
-      utterance.onstart = () => {
-        aiSpeakingRef.current = true;
-        setIsAIPlaying(true);
-        stopMic();
-        vedioRef.current?.play().catch(() => {});
+      let index = 0;
+      const speakNext = () => {
+        if (finished || myId !== speakIdRef.current) return;
+        if (index >= sentences.length) {
+          setTimeout(finish, 250);
+          return;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(sentences[index++]);
+        utterance.voice = voice;
+        utterance.lang = voice.lang;
+        utterance.rate = 0.98;
+        utterance.pitch = 1;
+        utterance.volume = 1;
+
+        utterance.onstart = () => {
+          if (started) return;
+          started = true;
+          aiSpeakingRef.current = true;
+          setIsAIPlaying(true);
+          stopMic();
+        };
+        utterance.onend = () => setTimeout(speakNext, 180); // short, natural pause between sentences
+        utterance.onerror = () => finish();
+
+        window.speechSynthesis.speak(utterance);
       };
 
-      utterance.onend = () => setTimeout(finish, 300);
-      utterance.onerror = () => finish();
-
       setSubtitle(text);
-      window.speechSynthesis.speak(utterance);
+      speakNext();
     });
   };
 
   // ---------- Intro + question narration ----------
   useEffect(() => {
-    if (!selectedVoice) return;
+    if (!voiceReady) return;
 
     const runIntro = async () => {
       if (isIntroPhase) {
@@ -183,7 +283,7 @@ function Step2Interview({ interviewData, onFinish }) {
           { restartMic: false }
         );
         await speakText(
-          "I will ask you a few questions based on the resume and role. Just answer them naturally, and take your time. Let's begin.",
+          "I will ask you a few questions based on your resume and the role. Just answer naturally, and take your time. Let's begin.",
           { restartMic: false }
         );
         setIntroPhase(false);
@@ -197,7 +297,7 @@ function Step2Interview({ interviewData, onFinish }) {
 
     runIntro();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedVoice, isIntroPhase, currentIndex]);
+  }, [voiceReady, isIntroPhase, currentIndex]);
 
   // Reset the clock whenever a new question appears (it starts after narration)
   useEffect(() => {
@@ -236,7 +336,6 @@ function Step2Interview({ interviewData, onFinish }) {
     rec.interimResults = false;
 
     rec.onresult = (e) => {
-      // FIX: read from resultIndex so mobile browsers don't duplicate or skip text
       let text = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
         if (e.results[i].isFinal) {
@@ -256,10 +355,8 @@ function Step2Interview({ interviewData, onFinish }) {
         setIsMicOn(false);
         alert("Microphone access is blocked. Allow it in your browser settings, or type your answer.");
       }
-      // "no-speech" and "aborted" are normal on mobile; onend handles the restart
     };
 
-    // FIX: mobile browsers end the session after short silence, so restart while we still want the mic
     rec.onend = () => {
       setIsListening(false);
       if (wantMicRef.current && !aiSpeakingRef.current) {
@@ -362,28 +459,31 @@ function Step2Interview({ interviewData, onFinish }) {
     };
   }, []);
 
-  const micStatus = isAIPlaying
-    ? "AI speaking…"
-    : isMicOn
-      ? (isListening ? "Listening…" : "Tap the mic to resume")
-      : "Mic off";
+  const botState = isAIPlaying
+    ? "speaking"
+    : isSubmitting
+      ? "thinking"
+      : isMicOn && isListening
+        ? "listening"
+        : "idle";
+
+  const botStatusText = {
+    speaking: "Speaking…",
+    thinking: "Evaluating your answer…",
+    listening: "Listening…",
+    idle: isMicOn ? "Tap the mic to resume" : "Mic off",
+  }[botState];
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50 via-white to-teal-100 flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-5xl min-h-[80vh] bg-white rounded-3xl shadow-2xl border border-gray-200 flex flex-col lg:flex-row overflow-hidden">
 
-        {/* Left Video / Controls Column */}
+        {/* Left: Bot avatar + status */}
         <div className="w-full lg:w-[35%] bg-white flex flex-col items-center p-6 space-y-6 border-r border-gray-200">
-          <div className="w-full max-w-md rounded-2xl overflow-hidden shadow-xl">
-            <video
-              src={vedioSource}
-              key={vedioSource}
-              ref={vedioRef}
-              muted
-              playsInline
-              preload="auto"
-              className="w-full h-auto object-cover"
-            />
+          <div className="w-full max-w-md rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50 border border-emerald-100 shadow-xl py-8 flex flex-col items-center gap-2">
+            <BotAvatar state={botState} />
+            <p className="text-sm font-semibold text-emerald-700">AI Interviewer</p>
+            <p className="text-xs text-gray-500 h-4">{botStatusText}</p>
           </div>
 
           {subtitle && (
@@ -457,7 +557,7 @@ function Step2Interview({ interviewData, onFinish }) {
                   {isMicOn ? <FaMicrophone size={20} /> : <FaMicrophoneSlash size={20} />}
                 </motion.button>
                 <span className="text-[10px] sm:text-xs text-gray-500 text-center max-w-[80px] leading-tight">
-                  {micStatus}
+                  {botStatusText}
                 </span>
               </div>
 
