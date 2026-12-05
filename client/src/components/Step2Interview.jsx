@@ -8,6 +8,8 @@ import { BsArrowRight } from 'react-icons/bs';
 import { splitIntoChunks, fetchSpeech, playUrl, stopSpeech } from '../utils/ttsPlayer';
 
 /* ---------- Small animated pieces ---------- */
+
+// Little equalizer bars (speaking indicator)
 function AudioBars({ active }) {
   return (
     <div className="flex items-center gap-[3px] h-4">
@@ -123,6 +125,11 @@ function Step2Interview({ interviewData, onFinish }) {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isFinishing, setIsFinishing] = useState(false);
   const [subtitle, setSubtitle] = useState("");
+
+  // ending the interview early
+  const [showEndConfirm, setShowEndConfirm] = useState(false);
+  const [answeredCount, setAnsweredCount] = useState(0);
+  const endedRef = useRef(false); // true once the interview is ending or has ended
 
   // mic / timer state
   const [isListening, setIsListening] = useState(false);
@@ -329,20 +336,25 @@ function Step2Interview({ interviewData, onFinish }) {
           `Hi ${userName}, it's great to meet you today. I hope you're feeling confident and ready.`,
           { restartMic: false }
         );
+        if (endedRef.current) return;
         await speakText(
           "I will ask you a few questions based on your resume and the role. Just answer naturally, and take your time. Let's begin.",
           { restartMic: false }
         );
+        if (endedRef.current) return;
         setIntroPhase(false);
       } else if (currentQuestion) {
         await new Promise((r) => setTimeout(r, 800));
+        if (endedRef.current) return;
         await speakText(currentQuestion.question);
+        if (endedRef.current) return;
         // Start the countdown only after the question has been spoken
         setTimerRunning(true);
       }
     };
 
     runIntro();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [voiceReady, isIntroPhase, currentIndex]);
 
   // Reset the clock whenever a new question appears (it starts after narration)
@@ -350,7 +362,7 @@ function Step2Interview({ interviewData, onFinish }) {
     if (isIntroPhase || !currentQuestion) return;
     setTimeLeft(currentQuestion.timeLimit || 60);
     setTimerRunning(false);
-    
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isIntroPhase, currentIndex]);
 
   // Countdown
@@ -368,6 +380,7 @@ function Step2Interview({ interviewData, onFinish }) {
     }, 1000);
 
     return () => clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isIntroPhase, currentIndex, timerRunning, feedback]);
 
   // ---------- Speech recognition (with auto-restart for mobile) ----------
@@ -442,7 +455,12 @@ function Step2Interview({ interviewData, onFinish }) {
         },
         { withCredentials: true }
       );
+      if (endedRef.current) {
+        setIsSubmitting(false);
+        return; // the interview was ended while this answer was being evaluated
+      }
       setFeedback(result.data.feedback);
+      if (answer.trim()) setAnsweredCount((c) => c + 1);
       setIsSubmitting(false);
       speakText(result.data.feedback, { restartMic: false });
     } catch (error) {
@@ -463,12 +481,16 @@ function Step2Interview({ interviewData, onFinish }) {
     }
 
     await speakText("Alright, let's move to the next question.", { restartMic: false });
+    if (endedRef.current) return;
     setCurrentIndex(currentIndex + 1);
   };
 
   const finishInterview = async () => {
+    endedRef.current = true;
+    setTimerRunning(false);
     stopMic();
     stopSpeech();
+    window.speechSynthesis?.cancel();
     setIsMicOn(false);
     setIsFinishing(true);
     try {
@@ -480,20 +502,51 @@ function Step2Interview({ interviewData, onFinish }) {
       onFinish(result.data);
     } catch (error) {
       console.error(error);
+      endedRef.current = false; // let the user try again
       alert(error?.response?.data?.message || "Could not finish the interview. Please try again.");
     } finally {
       setIsFinishing(false);
     }
   };
 
+  // "End Interview" button: stop the AI voice at once, then finish with what has been submitted so far
+  const endInterview = async () => {
+    setShowEndConfirm(false);
+    speakIdRef.current += 1; // invalidate any running speakText call
+    setIsAIPlaying(false);
+    aiSpeakingRef.current = false;
+    setSubtitle("");
+    await finishInterview();
+  };
+
+  // Best effort: if the tab is closed or the page is left, tell the server to end the interview.
+  // keepalive lets the request finish even while the page is unloading.
+  useEffect(() => {
+    const endOnLeave = (e) => {
+      if (e.persisted || endedRef.current) return; // page is going into the back/forward cache, or already ended
+      endedRef.current = true;
+      try {
+        fetch(ServerUrl + "/api/interview/finish", {
+          method: "POST",
+          credentials: "include",
+          keepalive: true,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ interviewId }),
+        });
+      } catch {}
+    };
+    window.addEventListener("pagehide", endOnLeave);
+    return () => window.removeEventListener("pagehide", endOnLeave);
+  }, [interviewId]);
+
   // Auto-submit when the time runs out
   useEffect(() => {
-    if (isIntroPhase || !currentQuestion || !timerRunning) return;
+    if (isIntroPhase || !currentQuestion || !timerRunning || endedRef.current) return;
 
     if (timeLeft === 0 && !isSubmitting && !feedback) {
       submitAnswer();
     }
-    
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeLeft]);
 
   // Cleanup on unmount
@@ -524,7 +577,30 @@ function Step2Interview({ interviewData, onFinish }) {
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50 via-white to-teal-100 flex items-center justify-center p-4 sm:p-6">
-      <div className="w-full max-w-5xl min-h-[80vh] bg-white rounded-3xl shadow-2xl border border-gray-200 flex flex-col lg:flex-row overflow-hidden">
+      <div className="w-full max-w-5xl min-h-[80vh] bg-white rounded-3xl shadow-2xl border border-gray-200 flex flex-col overflow-hidden">
+
+        {/* Top bar: title + End Interview */}
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3 border-b border-gray-200 bg-white">
+          <div className="min-w-0">
+            <h2 className="text-lg sm:text-xl font-bold text-emerald-600 truncate">
+              AI Smart Interview
+            </h2>
+            {!isIntroPhase && (
+              <p className="text-xs text-gray-400">
+                Question {currentIndex + 1} of {questions.length}
+              </p>
+            )}
+          </div>
+          <button
+            onClick={() => setShowEndConfirm(true)}
+            disabled={isFinishing || isSubmitting}
+            className="shrink-0 px-4 py-2 rounded-xl border border-red-200 bg-red-50 text-red-600 text-sm font-semibold hover:bg-red-100 transition disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            {isFinishing ? "Ending..." : "End Interview"}
+          </button>
+        </div>
+
+        <div className="flex flex-col lg:flex-row flex-1">
 
         {/* Left: Bot avatar + status */}
         <div className="w-full lg:w-[35%] bg-white flex flex-col items-center p-6 space-y-6 border-r border-gray-200">
@@ -572,10 +648,6 @@ function Step2Interview({ interviewData, onFinish }) {
 
         {/* Right Content Section */}
         <div className="flex-1 flex flex-col p-4 sm:p-6 md:p-8 relative">
-          <h2 className="text-xl sm:text-2xl font-bold text-emerald-600 mb-6">
-            AI Smart Interview
-          </h2>
-
           {!isIntroPhase && (
             <div className="relative mb-6 bg-gray-50 p-4 sm:p-6 rounded-2xl border border-gray-200 shadow-sm">
               <p className="text-xs sm:text-sm text-gray-400 mb-2">
@@ -641,7 +713,48 @@ function Step2Interview({ interviewData, onFinish }) {
             </motion.div>
           )}
         </div>
+        </div>
       </div>
+
+      {/* End Interview confirmation */}
+      {showEndConfirm && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setShowEndConfirm(false)}
+        >
+          <div
+            className="w-full max-w-sm bg-white rounded-2xl shadow-2xl p-6"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-lg font-bold text-gray-800">End the interview?</h3>
+            <p className="mt-2 text-sm text-gray-600 leading-relaxed">
+              You've submitted {answeredCount} of {questions.length} answers. The interview will
+              finish with the answers submitted so far.
+            </p>
+            {answer.trim() && !feedback && (
+              <p className="mt-2 text-sm text-amber-600">
+                Your current answer isn't submitted yet and won't be scored unless you submit it first.
+              </p>
+            )}
+            <div className="mt-6 flex gap-3">
+              <button
+                onClick={() => setShowEndConfirm(false)}
+                className="flex-1 py-2.5 rounded-xl border border-gray-300 text-gray-700 font-semibold hover:bg-gray-50 transition"
+              >
+                Keep going
+              </button>
+              <button
+                onClick={endInterview}
+                className="flex-1 py-2.5 rounded-xl bg-red-600 text-white font-semibold hover:bg-red-700 transition"
+              >
+                End interview
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
