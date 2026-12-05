@@ -7,7 +7,7 @@ import interviewRouter from "./routes/interview.route.js"
 import paymentRouter from "./routes/payment.route.js"
 import { globalLimiter, authLimiter } from "./middleware/limiters.js"
 import { requestTiming } from "./middleware/requestTiming.js"
-
+import ttsRouter from "./routes/tts.route.js"
 // The Express app without starting a server, so tests can run it over real HTTP.
 const app=express()
 
@@ -38,6 +38,7 @@ app.use("/api/auth" ,authLimiter,authRouter)
 app.use("/api/user",userRouter)
 app.use("/api/interview",interviewRouter)
 app.use("/api/payment",paymentRouter)
+app.use("/api/tts",ttsRouter)
 
 app.use((req,res)=>res.status(404).json({message:"Not found"}))
 
