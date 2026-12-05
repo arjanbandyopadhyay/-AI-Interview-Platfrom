@@ -1,10 +1,6 @@
 // client/src/utils/ttsPlayer.js
 import axios from "axios";
 import { ServerUrl } from "../App";
-
-// One shared <audio> element. Mobile browsers only allow audio that starts from a
-// user tap, so call unlockAudio() once inside the "Start Interview" click handler.
-// After that, the same element can play the AI voice automatically.
 let audioEl = null;
 let currentDone = null;
 
