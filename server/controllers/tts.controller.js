@@ -1,6 +1,8 @@
 
+// Free by default: uses Microsoft Edge's online neural voices via the "node-edge-tts" package.
 // If GOOGLE_TTS_API_KEY is set, it switches to Google Cloud Text-to-Speech instead.
 // No client changes are needed either way.
+
 import crypto from "crypto";
 import fs from "fs/promises";
 import os from "os";
