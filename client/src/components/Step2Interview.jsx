@@ -5,11 +5,10 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { ServerUrl } from '../App';
 import { BsArrowRight } from 'react-icons/bs';
+import RatingModal from './RatingModal';
 import { splitIntoChunks, getSpeech, clearSpeechCache, playUrl, stopSpeech } from '../utils/ttsPlayer';
 
-/* ---------- Small animated pieces ---------- */
 
-// Little equalizer bars (speaking indicator)
 function AudioBars({ active }) {
   return (
     <div className="flex items-center gap-[3px] h-4">
@@ -88,9 +87,7 @@ function BotAvatar({ state }) {
   );
 }
 
-/* ---------- Browser voice (fallback) ---------- */
 
-// Prefer natural / neural / network voices over the default robotic ones
 const pickBestVoice = (voices) => {
   const english = voices.filter((v) => v.lang?.toLowerCase().startsWith("en"));
   const pool = english.length ? english : voices;
@@ -131,16 +128,20 @@ function Step2Interview({ interviewData, onFinish }) {
   const [answeredCount, setAnsweredCount] = useState(0);
   const endedRef = useRef(false); // true once the interview is ending or has ended
 
+  // rating pop-up shown after the interview has been finished
+  const [showRating, setShowRating] = useState(false);
+  const [finishResult, setFinishResult] = useState(null);
+
   // mic / timer state
   const [isListening, setIsListening] = useState(false);
   const [timerRunning, setTimerRunning] = useState(false);
   const wantMicRef = useRef(false);
   const aiSpeakingRef = useRef(false);
   const restartTimerRef = useRef(null);
-  const voiceRef = useRef(null);      // browser fallback voice (kept in a ref so late loading can't restart the intro)
-  const speakIdRef = useRef(0);       // identifies the latest speakText call
-  const cloudOkRef = useRef(true);    // turns false for the session if the cloud voice keeps failing or is slow
-  const cloudStrikesRef = useRef(0);  // consecutive slow/failed cloud clips
+  const voiceRef = useRef(null);      
+  const speakIdRef = useRef(0);       
+  const cloudOkRef = useRef(true);    
+  const cloudStrikesRef = useRef(0);  
 
   const currentQuestion = questions[currentIndex];
   const isLastQuestion = currentIndex + 1 >= questions.length;
@@ -313,13 +314,13 @@ function Step2Interview({ interviewData, onFinish }) {
           return;
         }
         if (index >= chunks.length) {
-          setTimeout(finish, 150); // tiny pause so the mic doesn't catch the end of the AI's voice
+          setTimeout(finish, 150); 
           return;
         }
 
         const i = index++;
 
-        // Use the cloud clip if it's ready (or arrives quickly); otherwise don't make the user wait
+      
         const clip = await Promise.race([
           clips[i],
           new Promise((r) => setTimeout(() => r("slow"), SLOW_CLOUD_MS)),
@@ -338,7 +339,6 @@ function Step2Interview({ interviewData, onFinish }) {
             cloudStrikesRef.current = 0;
           } catch {}
         } else if (cloudOkRef.current) {
-          // the cloud clip failed or was too slow: after two in a row, stop using the cloud voice
           cloudStrikesRef.current += 1;
           if (cloudStrikesRef.current >= 2) cloudOkRef.current = false;
         }
@@ -374,10 +374,9 @@ function Step2Interview({ interviewData, onFinish }) {
     if (currentIndex + 1 < questions.length) {
       prefetchSpeech(questionSpeech(currentIndex + 1));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    
   }, [currentIndex]);
-
-  // ---------- Intro + question narration ----------
+  
   useEffect(() => {
     if (!voiceReady) return;
 
@@ -541,7 +540,9 @@ function Step2Interview({ interviewData, onFinish }) {
         { interviewId },
         { withCredentials: true }
       );
-      onFinish(result.data);
+     
+      setFinishResult(result.data);
+      setShowRating(true);
     } catch (error) {
       console.error(error);
       endedRef.current = false; // let the user try again
@@ -561,8 +562,7 @@ function Step2Interview({ interviewData, onFinish }) {
     await finishInterview();
   };
 
-  // Best effort: if the tab is closed or the page is left, tell the server to end the interview.
-  // keepalive lets the request finish even while the page is unloading.
+ 
   useEffect(() => {
     const endOnLeave = (e) => {
       if (e.persisted || endedRef.current) return; // page is going into the back/forward cache, or already ended
@@ -797,6 +797,17 @@ function Step2Interview({ interviewData, onFinish }) {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Rating pop-up after the interview */}
+      {showRating && (
+        <RatingModal
+          interviewId={interviewId}
+          onDone={() => {
+            setShowRating(false);
+            onFinish(finishResult);
+          }}
+        />
       )}
     </div>
   );
