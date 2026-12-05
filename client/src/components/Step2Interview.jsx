@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { ServerUrl } from '../App';
 import { BsArrowRight } from 'react-icons/bs';
-import { splitIntoChunks, fetchSpeech, playUrl, stopSpeech } from '../utils/ttsPlayer';
+import { splitIntoChunks, getSpeech, clearSpeechCache, playUrl, stopSpeech } from '../utils/ttsPlayer';
 
 /* ---------- Small animated pieces ---------- */
 
@@ -139,7 +139,8 @@ function Step2Interview({ interviewData, onFinish }) {
   const restartTimerRef = useRef(null);
   const voiceRef = useRef(null);      // browser fallback voice (kept in a ref so late loading can't restart the intro)
   const speakIdRef = useRef(0);       // identifies the latest speakText call
-  const cloudOkRef = useRef(true);    // turns false for the session if the cloud voice fails
+  const cloudOkRef = useRef(true);    // turns false for the session if the cloud voice keeps failing or is slow
+  const cloudStrikesRef = useRef(0);  // consecutive slow/failed cloud clips
 
   const currentQuestion = questions[currentIndex];
   const isLastQuestion = currentIndex + 1 >= questions.length;
@@ -161,7 +162,7 @@ function Step2Interview({ interviewData, onFinish }) {
     window.speechSynthesis.onvoiceschanged = loadVoices;
 
     // Don't block the interview forever if the browser reports no voices at all
-    const readyTimer = setTimeout(() => setVoiceReady(true), 1500);
+    const readyTimer = setTimeout(() => setVoiceReady(true), 400);
 
     return () => {
       clearTimeout(readyTimer);
@@ -200,6 +201,21 @@ function Step2Interview({ interviewData, onFinish }) {
   };
 
   // ---------- Text to speech ----------
+  // If a cloud clip isn't ready within this time, the browser voice reads that sentence instead,
+  // so the interview never sits waiting on a slow request.
+  const SLOW_CLOUD_MS = 3500;
+
+  const introText = `Hi ${userName}, it's great to meet you today. I hope you're feeling confident and ready. I will ask you a few questions based on your resume and the role. Just answer naturally, and take your time. Let's begin.`;
+
+  // The "Next question." lead-in is part of the same audio, so there's no separate wait between them
+  const questionSpeech = (i) => (i > 0 ? "Next question. " : "") + (questions[i]?.question || "");
+
+  // Request audio early so it is usually ready when needed
+  const prefetchSpeech = (text) => {
+    if (!text || !cloudOkRef.current) return;
+    splitIntoChunks(text).forEach((c) => getSpeech(c));
+  };
+
   // Speaks one chunk with the browser voice (fallback path)
   const speakWithBrowser = (text, onStart) =>
     new Promise((resolve) => {
@@ -208,20 +224,39 @@ function Step2Interview({ interviewData, onFinish }) {
         resolve();
         return;
       }
+
+      let done = false;
+      let poll = null;
+      let cap = null;
+      const end = () => {
+        if (done) return;
+        done = true;
+        clearInterval(poll);
+        clearTimeout(cap);
+        resolve();
+      };
+      // Some browsers never fire "end", so also stop waiting when speech has clearly finished
+      cap = setTimeout(end, text.length * 110 + 3000);
+
       const u = new SpeechSynthesisUtterance(text);
       u.voice = voice;
       u.lang = voice.lang;
       u.rate = 0.98;
       u.pitch = 1;
       u.volume = 1;
-      u.onstart = () => onStart?.();
-      u.onend = () => resolve();
-      u.onerror = () => resolve();
+      u.onstart = () => {
+        onStart?.();
+        poll = setInterval(() => {
+          const synth = window.speechSynthesis;
+          if (!synth.speaking && !synth.pending) end();
+        }, 300);
+      };
+      u.onend = end;
+      u.onerror = end;
       window.speechSynthesis.speak(u);
     });
 
-  // Cloud voice first (Google Cloud TTS via our server), browser voice if it fails.
-  // Audio for all chunks is requested up front, so chunk 2 is usually ready when chunk 1 ends.
+  // Cloud voice first (our server), browser voice if the cloud clip fails or is too slow.
   const speakText = (text, { restartMic = true } = {}) =>
     new Promise((resolve) => {
       const myId = ++speakIdRef.current;
@@ -230,23 +265,12 @@ function Step2Interview({ interviewData, onFinish }) {
       let safetyTimer = null;
 
       const chunks = splitIntoChunks(text);
-
-      const prefetched = chunks.map((c) =>
-        cloudOkRef.current
-          ? fetchSpeech(c).catch(() => {
-              cloudOkRef.current = false; // stop trying cloud for the rest of this session
-              return null;
-            })
-          : Promise.resolve(null)
-      );
+      const clips = chunks.map((c) => (cloudOkRef.current ? getSpeech(c) : Promise.resolve(null)));
 
       const finish = () => {
         if (finished) return;
         finished = true;
         clearTimeout(safetyTimer);
-
-        // free any audio that was fetched but never played
-        prefetched.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u)).catch(() => {}));
 
         // A newer speakText call took over: don't touch shared state
         if (myId !== speakIdRef.current) {
@@ -275,7 +299,7 @@ function Step2Interview({ interviewData, onFinish }) {
         stopMic();
       };
 
-      const estimatedMs = text.length * 110 + chunks.length * 2000 + 8000;
+      const estimatedMs = text.length * 110 + chunks.length * 4000 + 3000;
       safetyTimer = setTimeout(() => {
         stopSpeech();
         window.speechSynthesis?.cancel();
@@ -289,42 +313,69 @@ function Step2Interview({ interviewData, onFinish }) {
           return;
         }
         if (index >= chunks.length) {
-          setTimeout(finish, 200);
+          setTimeout(finish, 150); // tiny pause so the mic doesn't catch the end of the AI's voice
           return;
         }
 
         const i = index++;
-        const url = await prefetched[i];
+
+        // Use the cloud clip if it's ready (or arrives quickly); otherwise don't make the user wait
+        const clip = await Promise.race([
+          clips[i],
+          new Promise((r) => setTimeout(() => r("slow"), SLOW_CLOUD_MS)),
+        ]);
 
         if (finished || myId !== speakIdRef.current) {
-          if (url) URL.revokeObjectURL(url);
           finish();
           return;
         }
 
-        try {
-          if (!url) throw new Error("no cloud audio");
-          await playUrl(url, markStarted);
-        } catch {
-          if (finished || myId !== speakIdRef.current) {
-            finish();
-            return;
-          }
+        let played = false;
+        if (clip && clip !== "slow") {
+          try {
+            await playUrl(clip, markStarted);
+            played = true;
+            cloudStrikesRef.current = 0;
+          } catch {}
+        } else if (cloudOkRef.current) {
+          // the cloud clip failed or was too slow: after two in a row, stop using the cloud voice
+          cloudStrikesRef.current += 1;
+          if (cloudStrikesRef.current >= 2) cloudOkRef.current = false;
+        }
+
+        if (finished || myId !== speakIdRef.current) {
+          finish();
+          return;
+        }
+        if (!played) {
           await speakWithBrowser(chunks[i], markStarted);
-        } finally {
-          if (url) URL.revokeObjectURL(url);
         }
 
         if (finished || myId !== speakIdRef.current) {
           finish();
           return;
         }
-        setTimeout(speakNext, 120); // short natural pause between chunks
+        speakNext();
       };
 
       setSubtitle(text);
       speakNext();
     });
+
+  // Fetch the intro and first question audio as soon as the page opens
+  useEffect(() => {
+    prefetchSpeech(introText);
+    prefetchSpeech(questionSpeech(0));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // While the user answers a question, fetch the next question's audio
+  useEffect(() => {
+    if (currentIndex + 1 < questions.length) {
+      prefetchSpeech(questionSpeech(currentIndex + 1));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentIndex]);
 
   // ---------- Intro + question narration ----------
   useEffect(() => {
@@ -332,21 +383,13 @@ function Step2Interview({ interviewData, onFinish }) {
 
     const runIntro = async () => {
       if (isIntroPhase) {
-        await speakText(
-          `Hi ${userName}, it's great to meet you today. I hope you're feeling confident and ready.`,
-          { restartMic: false }
-        );
-        if (endedRef.current) return;
-        await speakText(
-          "I will ask you a few questions based on your resume and the role. Just answer naturally, and take your time. Let's begin.",
-          { restartMic: false }
-        );
+        await speakText(introText, { restartMic: false });
         if (endedRef.current) return;
         setIntroPhase(false);
       } else if (currentQuestion) {
-        await new Promise((r) => setTimeout(r, 800));
+        await new Promise((r) => setTimeout(r, 250));
         if (endedRef.current) return;
-        await speakText(currentQuestion.question);
+        await speakText(questionSpeech(currentIndex));
         if (endedRef.current) return;
         // Start the countdown only after the question has been spoken
         setTimerRunning(true);
@@ -470,7 +513,7 @@ function Step2Interview({ interviewData, onFinish }) {
     }
   };
 
-  const handleNext = async () => {
+  const handleNext = () => {
     setAnswer('');
     setFeedback('');
     setTimerRunning(false);
@@ -480,8 +523,7 @@ function Step2Interview({ interviewData, onFinish }) {
       return;
     }
 
-    await speakText("Alright, let's move to the next question.", { restartMic: false });
-    if (endedRef.current) return;
+    // "Next question." is spoken as part of the next question's audio
     setCurrentIndex(currentIndex + 1);
   };
 
@@ -556,6 +598,7 @@ function Step2Interview({ interviewData, onFinish }) {
       clearTimeout(restartTimerRef.current);
       speakIdRef.current += 1; // invalidate any running speakText call
       stopSpeech();
+      clearSpeechCache();
       window.speechSynthesis.cancel();
     };
   }, []);
