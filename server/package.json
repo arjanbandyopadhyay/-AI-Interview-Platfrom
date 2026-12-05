@@ -21,7 +21,10 @@
     "mongoose": "^9.9.5",
     "multer": "^2.3.0",
     "nodemon": "^3.1.14",
-    "pdfjs-dist": "^6.3.289",
-    "razorpay": "^2.9.8"
+        "pdfjs-dist": "^6.3.289",
+    "razorpay": "^2.9.8",
+    "node-edge-tts": "^1.2.8"
   }
-}
+
+  }
+
