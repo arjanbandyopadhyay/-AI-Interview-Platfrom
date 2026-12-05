@@ -1,11 +1,6 @@
-// server/controllers/tts.controller.js
-//
-// Free by default: uses Microsoft Edge's online neural voices via the "node-edge-tts" package.
+
 // If GOOGLE_TTS_API_KEY is set, it switches to Google Cloud Text-to-Speech instead.
 // No client changes are needed either way.
-//
-// Setup (free mode):   cd server && npm install node-edge-tts
-// ES module syntax. If your server uses CommonJS, change the imports/exports to require/module.exports.
 import crypto from "crypto";
 import fs from "fs/promises";
 import os from "os";
@@ -73,7 +68,7 @@ const synthEdge = (text) =>
           lang: EDGE_VOICE.split("-").slice(0, 2).join("-"), // e.g. "en-IN"
           outputFormat: "audio-24khz-48kbitrate-mono-mp3",
           rate: "-3%",
-          timeout: 10000,
+          timeout: 6000,
         });
         await tts.ttsPromise(text, file);
         const buf = await fs.readFile(file);
