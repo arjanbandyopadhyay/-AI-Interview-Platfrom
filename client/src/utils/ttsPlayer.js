@@ -28,7 +28,7 @@ export const unlockAudio = () => {
 
 // Split text into chunks of whole sentences (<= max characters) so the first
 // chunk starts playing quickly and each request stays small.
-export const splitIntoChunks = (text, max = 220) => {
+export const splitIntoChunks = (text, max = 220, firstMax = 110) => {
   const sentences = (text.match(/[^.!?]+[.!?]*/g) || [text])
     .map((s) => s.trim())
     .filter(Boolean);
@@ -46,7 +46,8 @@ export const splitIntoChunks = (text, max = 220) => {
   const chunks = [];
   let cur = "";
   for (const p of pieces) {
-    if (cur && (cur + " " + p).length > max) {
+    const limit = chunks.length === 0 ? firstMax : max; // keep the first chunk short so audio starts sooner
+    if (cur && (cur + " " + p).length > limit) {
       chunks.push(cur);
       cur = p;
     } else {
@@ -62,9 +63,31 @@ export const fetchSpeech = async (text) => {
   const res = await axios.post(
     ServerUrl + "/api/tts",
     { text },
-    { responseType: "blob", withCredentials: true, timeout: 15000 }
+    { responseType: "blob", withCredentials: true, timeout: 8000 }
   );
   return URL.createObjectURL(res.data);
+};
+
+// Cache of speech requests (text -> Promise of an object URL, or null if it failed).
+// Calling getSpeech() early (prefetch) means the audio is usually ready by the time it's needed.
+const speechCache = new Map();
+
+export const getSpeech = (text) => {
+  if (!speechCache.has(text)) {
+    const p = fetchSpeech(text)
+      .catch(() => null)
+      .then((url) => {
+        if (!url) speechCache.delete(text); // don't remember failures
+        return url;
+      });
+    speechCache.set(text, p);
+  }
+  return speechCache.get(text);
+};
+
+export const clearSpeechCache = () => {
+  speechCache.forEach((p) => p.then((u) => u && URL.revokeObjectURL(u)).catch(() => {}));
+  speechCache.clear();
 };
 
 // Play one audio URL; resolves when it ends (or is stopped), rejects on error
