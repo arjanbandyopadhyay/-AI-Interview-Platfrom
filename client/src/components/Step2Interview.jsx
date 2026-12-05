@@ -24,6 +24,13 @@ function Step2Interview({ interviewData, onFinish }) {
   const [voiceGender, setVoiceGender] = useState("female");
   const [subtitle, setSubtitle] = useState("");
 
+  // --- new: mic / timer state ---
+  const [isListening, setIsListening] = useState(false);   // is the browser recognizer actually running?
+  const [timerRunning, setTimerRunning] = useState(false); // countdown starts after the question is spoken
+  const wantMicRef = useRef(false);        // should the mic be running right now?
+  const aiSpeakingRef = useRef(false);     // is the AI speaking right now? (ref avoids stale state)
+  const restartTimerRef = useRef(null);
+
   const vedioRef = useRef(null);
   const currentQuestion = questions[currentIndex];
   const isLastQuestion = currentIndex + 1 >= questions.length;
@@ -32,6 +39,7 @@ function Step2Interview({ interviewData, onFinish }) {
     isMicOnRef.current = isMicOn;
   }, [isMicOn]);
 
+  // ---------- Voices ----------
   useEffect(() => {
     const loadVoices = () => {
       const voices = window.speechSynthesis.getVoices();
@@ -61,6 +69,8 @@ function Step2Interview({ interviewData, onFinish }) {
         return;
       }
 
+      // FIX: `fallback` was never defined (crashed on many Android devices)
+      const fallback = voices.find(v => v.lang?.toLowerCase().startsWith("en")) || voices[0];
       const looksMale = /\b(male|man|guy)\b/i.test(fallback.name);
       setSelectedVoice(fallback);
       setVoiceGender(looksMale ? "male" : "female");
@@ -68,13 +78,52 @@ function Step2Interview({ interviewData, onFinish }) {
 
     loadVoices();
     window.speechSynthesis.onvoiceschanged = loadVoices;
+
+    return () => {
+      window.speechSynthesis.onvoiceschanged = null;
+    };
   }, []);
 
   const vedioSource = voiceGender === "male" ? maleVedio : femaleVedio;
 
+  // ---------- Mic controls ----------
+  const startMic = () => {
+    wantMicRef.current = true;
+    if (aiSpeakingRef.current) return; // will be started when the AI finishes speaking
+    try {
+      recognitionRef.current?.start(); // throws if already running; that's fine
+    } catch {}
+  };
 
+  const stopMic = () => {
+    wantMicRef.current = false;
+    clearTimeout(restartTimerRef.current);
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+  };
+
+  const toggleMic = () => {
+    // Mic is "on" but the browser stopped it: one tap resumes it
+    if (isMicOn && !isListening && !aiSpeakingRef.current) {
+      startMic();
+      return;
+    }
+    if (isMicOn) {
+      stopMic();
+    } else {
+      startMic();
+    }
+    setIsMicOn(!isMicOn);
+  };
+
+  // ---------- Text to speech ----------
   const speakText = (text, { restartMic = true } = {}) => {
     return new Promise((resolve) => {
+      // FIX: declared before `finish` so it can never be used before initialization
+      let finished = false;
+      let safetyTimer = null;
+
       const finish = () => {
         if (finished) return;
         finished = true;
@@ -83,6 +132,7 @@ function Step2Interview({ interviewData, onFinish }) {
           vedioRef.current.pause();
           vedioRef.current.currentTime = 0;
         }
+        aiSpeakingRef.current = false;
         setIsAIPlaying(false);
         if (restartMic && isMicOnRef.current) {
           startMic();
@@ -90,8 +140,6 @@ function Step2Interview({ interviewData, onFinish }) {
         setSubtitle("");
         resolve();
       };
-
-      let finished = false;
 
       if (!window.speechSynthesis || !selectedVoice) {
         finish();
@@ -106,11 +154,11 @@ function Step2Interview({ interviewData, onFinish }) {
       utterance.pitch = 1.05;
       utterance.volume = 1.05;
 
-    
       const estimatedMs = Math.max(4000, humanText.length * 90);
-      const safetyTimer = setTimeout(finish, estimatedMs);
+      safetyTimer = setTimeout(finish, estimatedMs);
 
       utterance.onstart = () => {
+        aiSpeakingRef.current = true;
         setIsAIPlaying(true);
         stopMic();
         vedioRef.current?.play().catch(() => {});
@@ -124,6 +172,7 @@ function Step2Interview({ interviewData, onFinish }) {
     });
   };
 
+  // ---------- Intro + question narration ----------
   useEffect(() => {
     if (!selectedVoice) return;
 
@@ -141,16 +190,26 @@ function Step2Interview({ interviewData, onFinish }) {
       } else if (currentQuestion) {
         await new Promise((r) => setTimeout(r, 800));
         await speakText(currentQuestion.question);
+        // Start the countdown only after the question has been spoken
+        setTimerRunning(true);
       }
     };
 
     runIntro();
-    
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedVoice, isIntroPhase, currentIndex]);
+
+  // Reset the clock whenever a new question appears (it starts after narration)
   useEffect(() => {
     if (isIntroPhase || !currentQuestion) return;
-
     setTimeLeft(currentQuestion.timeLimit || 60);
+    setTimerRunning(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isIntroPhase, currentIndex]);
+
+  // Countdown
+  useEffect(() => {
+    if (isIntroPhase || !currentQuestion || !timerRunning || feedback) return;
 
     const timer = setInterval(() => {
       setTimeLeft((prev) => {
@@ -163,50 +222,69 @@ function Step2Interview({ interviewData, onFinish }) {
     }, 1000);
 
     return () => clearInterval(timer);
-  }, [isIntroPhase, currentIndex, currentQuestion]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isIntroPhase, currentIndex, timerRunning, feedback]);
 
+  // ---------- Speech recognition (with auto-restart for mobile) ----------
   useEffect(() => {
-    if (!("webkitSpeechRecognition" in window || "SpeechRecognition" in window)) return;
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) return;
 
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const recognition = new SpeechRecognition();
-    recognition.lang = "en-US";
-    recognition.continuous = true;
-    recognition.interimResults = false;
+    const rec = new SR();
+    rec.lang = "en-IN"; // use "en-US" if you prefer
+    rec.continuous = true;
+    rec.interimResults = false;
 
-    recognition.onresult = (event) => {
-      const transcript = event.results[event.results.length - 1][0].transcript;
-      setAnswer((prev) => prev + " " + transcript);
+    rec.onresult = (e) => {
+      // FIX: read from resultIndex so mobile browsers don't duplicate or skip text
+      let text = "";
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        if (e.results[i].isFinal) {
+          text += e.results[i][0].transcript + " ";
+        }
+      }
+      if (text.trim()) {
+        setAnswer((prev) => (prev ? prev.trimEnd() + " " : "") + text.trim());
+      }
     };
 
-    recognitionRef.current = recognition;
+    rec.onstart = () => setIsListening(true);
+
+    rec.onerror = (e) => {
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        wantMicRef.current = false;
+        setIsMicOn(false);
+        alert("Microphone access is blocked. Allow it in your browser settings, or type your answer.");
+      }
+      // "no-speech" and "aborted" are normal on mobile; onend handles the restart
+    };
+
+    // FIX: mobile browsers end the session after short silence, so restart while we still want the mic
+    rec.onend = () => {
+      setIsListening(false);
+      if (wantMicRef.current && !aiSpeakingRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = setTimeout(() => {
+          try {
+            rec.start();
+          } catch {}
+        }, 300);
+      }
+    };
+
+    recognitionRef.current = rec;
+
+    return () => {
+      wantMicRef.current = false;
+      clearTimeout(restartTimerRef.current);
+      rec.onend = null;
+      try {
+        rec.abort();
+      } catch {}
+    };
   }, []);
 
-  const startMic = () => {
-    if (recognitionRef.current && !isAIPlaying) {
-      try {
-        recognitionRef.current.start();
-      } catch {}
-    }
-  };
-
-  const stopMic = () => {
-    if (recognitionRef.current) {
-      try {
-        recognitionRef.current.stop();
-      } catch {}
-    }
-  };
-
-  const toggleMic = () => {
-    if (isMicOn) {
-      stopMic();
-    } else {
-      startMic();
-    }
-    setIsMicOn(!isMicOn);
-  };
-
+  // ---------- Submit / next / finish ----------
   const submitAnswer = async () => {
     if (isSubmitting) return;
     stopMic();
@@ -235,16 +313,15 @@ function Step2Interview({ interviewData, onFinish }) {
   const handleNext = async () => {
     setAnswer('');
     setFeedback('');
+    setTimerRunning(false);
 
     if (currentIndex + 1 >= questions.length) {
       finishInterview();
       return;
     }
 
-    
     await speakText("Alright, let's move to the next question.", { restartMic: false });
     setCurrentIndex(currentIndex + 1);
-   
   };
 
   const finishInterview = async () => {
@@ -257,7 +334,6 @@ function Step2Interview({ interviewData, onFinish }) {
         { interviewId },
         { withCredentials: true }
       );
-      console.log(result.data)
       onFinish(result.data);
     } catch (error) {
       console.error(error);
@@ -267,25 +343,30 @@ function Step2Interview({ interviewData, onFinish }) {
     }
   };
 
+  // Auto-submit when the time runs out
   useEffect(() => {
-    if (isIntroPhase || !currentQuestion) return;
+    if (isIntroPhase || !currentQuestion || !timerRunning) return;
 
-  
     if (timeLeft === 0 && !isSubmitting && !feedback) {
       submitAnswer();
     }
-
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [timeLeft]);
 
+  // Cleanup on unmount
   useEffect(() => {
     return () => {
-      if (recognitionRef.current) {
-        recognitionRef.current.stop();
-        recognitionRef.current.abort();
-      }
+      wantMicRef.current = false;
+      clearTimeout(restartTimerRef.current);
       window.speechSynthesis.cancel();
     };
   }, []);
+
+  const micStatus = isAIPlaying
+    ? "AI speaking…"
+    : isMicOn
+      ? (isListening ? "Listening…" : "Tap the mic to resume")
+      : "Mic off";
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-emerald-50 via-white to-teal-100 flex items-center justify-center p-4 sm:p-6">
@@ -367,13 +448,18 @@ function Step2Interview({ interviewData, onFinish }) {
 
           {!feedback ? (
             <div className="flex items-center gap-4 mt-6">
-              <motion.button
-                onClick={toggleMic}
-                whileTap={{ scale: 0.9 }}
-                className="w-12 h-12 sm:w-14 sm:h-14 flex items-center justify-center rounded-full bg-black text-white shadow-lg shrink-0"
-              >
-                {isMicOn ? <FaMicrophone size={20} /> : <FaMicrophoneSlash size={20} />}
-              </motion.button>
+              <div className="flex flex-col items-center gap-1 shrink-0">
+                <motion.button
+                  onClick={toggleMic}
+                  whileTap={{ scale: 0.9 }}
+                  className="w-12 h-12 sm:w-14 sm:h-14 flex items-center justify-center rounded-full bg-black text-white shadow-lg"
+                >
+                  {isMicOn ? <FaMicrophone size={20} /> : <FaMicrophoneSlash size={20} />}
+                </motion.button>
+                <span className="text-[10px] sm:text-xs text-gray-500 text-center max-w-[80px] leading-tight">
+                  {micStatus}
+                </span>
+              </div>
 
               <motion.button
                 onClick={submitAnswer}
