@@ -76,12 +76,12 @@ function Step1SetUp({ onStart }) {
 
   const handleStart = async () => {
     if (!canStart) return;
-    unlockAudio(); 
+    unlockAudio();
     setError("")
     setLoading(true)
     try {
       const result = await axios.post(
-        ServerUrl + "/api/interview/generate-questions",
+        ServerUrl + "/api/interview/start-live",
         { role, experience, mode, resumeText, projects, skills },
         { withCredentials: true }
       )
@@ -106,7 +106,6 @@ function Step1SetUp({ onStart }) {
 
       <div className="w-full max-w-6xl bg-white rounded-3xl shadow-2xl grid md:grid-cols-2 overflow-clip">
 
-        {/* Left panel: desktop only, so phones go straight to the form */}
         <motion.div
           initial={{ opacity: 0, x: -80 }}
           animate={{ opacity: 1, x: 0 }}
@@ -147,14 +146,12 @@ function Step1SetUp({ onStart }) {
           </div>
         </motion.div>
 
-        {/* Right panel: the form */}
         <motion.div
           initial={{ opacity: 0, y: 30 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.6 }}
           className="p-6 sm:p-8 md:p-12 bg-white flex flex-col">
 
-          {/* Short heading for phones */}
           <div className="md:hidden mb-6">
             <h1 className="text-2xl font-bold text-gray-800">Start Your AI Interview</h1>
             <p className="text-sm text-gray-600 mt-1">Practice real interview scenarios powered by AI</p>
@@ -276,7 +273,6 @@ function Step1SetUp({ onStart }) {
             )}
           </div>
 
-          
           <div className="sticky bottom-0 mt-6 -mx-6 sm:-mx-8 md:-mx-12 px-6 sm:px-8 md:px-12 pt-4 pb-[max(1rem,env(safe-area-inset-bottom))] md:pb-0 bg-white/95 backdrop-blur border-t border-gray-100 md:border-0 md:bg-transparent">
             {error && (
               <p className="mb-3 text-sm text-red-600 text-center" role="alert">{error}</p>
@@ -293,11 +289,11 @@ function Step1SetUp({ onStart }) {
               whileHover={canStart ? { scale: 1.03 } : undefined}
               whileTap={canStart ? { scale: 0.95 } : undefined}
               className="w-full bg-green-600 hover:bg-green-700 disabled:bg-gray-400 disabled:hover:bg-gray-400 disabled:cursor-not-allowed text-white py-3 rounded-full text-lg font-semibold transition duration-300 shadow-md cursor-pointer">
-              {loading ? "Preparing your interview..." : "Start Interview"}
+              {loading ? "Starting your interview..." : "Start Interview"}
             </motion.button>
             {loading && (
               <p className="mt-2 text-xs text-gray-500 text-center">
-                Generating your questions. This can take up to a minute if the server is waking up.
+                Setting up your interview. This can take up to a minute if the server is waking up.
               </p>
             )}
           </div>
