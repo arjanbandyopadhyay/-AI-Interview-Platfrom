@@ -5,6 +5,7 @@ const questionsSchema= new mongoose .Schema({
    timeLimit:Number,
    answer:String,
    feedback:String,
+   kind:String,
    score:{type: Number,default:0},
    confidence:{type: Number,default:0},
    communication:{type: Number,default:0},
@@ -35,6 +36,10 @@ const interviewSchema=new mongoose.Schema({
 
         },
         questions:[questionsSchema],
+        live:{type:Boolean, default:false},
+        startedAt:Date,
+        durationSec:Number,
+        turnLockAt:Date,
         finalScore:{type:Number, default:0},
         status:{
             type:String,
