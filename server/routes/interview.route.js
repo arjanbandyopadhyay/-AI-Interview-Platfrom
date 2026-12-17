@@ -1,5 +1,4 @@
 import express from "express"
-import { analyseResume, generateQuestion, submitAnswer, finishInterview, getMyInterviews, getInterviewReport, startLiveInterview, submitTurn } from "../controllers/interview.Controller.js"
 import isAuth from "../middleware/isAuth.js"
 import { uploadResume } from "../middleware/multer.js"
 import { resumeLimiter, generateLimiter, answerLimiter } from "../middleware/limiters.js"
