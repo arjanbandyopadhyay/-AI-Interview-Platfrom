@@ -5,8 +5,6 @@ import axios from "axios"
 import { useDispatch } from "react-redux"
 import { setUserData } from "./redux/userSlice"
 
-// The landing page loads eagerly; every other page is a separate chunk that is downloaded when the user
-// navigates to it, so first-time visitors do not pay for recharts, jsPDF, Firebase and the interview UI up front.
 const Auth = lazy(() => import('./pages/auth'))
 const InterviewPage = lazy(() => import("./pages/InterviewPage"))
 const InterviewHistory = lazy(() => import("./pages/InterviewHistory"))
@@ -17,7 +15,7 @@ const RouteFallback = () => (
   <div className="min-h-screen flex items-center justify-center text-gray-500">Loading...</div>
 )
 
-export const ServerUrl = import.meta.env.VITE_API_URL || "https://ai-interview-platfrom.onrender.com"
+export const ServerUrl = import.meta.env.VITE_API_URL ?? ""
 
 function App() {
   const dispatch=useDispatch()
